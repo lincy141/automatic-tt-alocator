@@ -450,7 +450,15 @@ export function describeSyncError(err) {
     return 'The subject type could not be saved: ' + msg + '. The database does not accept this subject type yet - run supabase-migration-subject-type-theory-lab.sql in the Supabase SQL editor, then try again. Nothing was changed.';
   }
   if (code === '23503' || /foreign key/i.test(msg)) {
-    return 'That can\u2019t be removed while other records still depend on it. Reassign or delete those first, then try again.';
+    // A foreign-key error fires both when removing a parent row AND when saving a row that points at
+    // something missing (e.g. a period using a room/faculty/subject that isn't in the database).
+    // Show the database's own detail so the real culprit is visible instead of guessing.
+    const detail = [msg, err?.details].filter(Boolean).join(' | ');
+    const saving = /insert or update/i.test(msg);
+    return (saving
+      ? 'Could not save: a record points to something that does not exist in the database. '
+      : 'That can\u2019t be removed while other records still depend on it. Reassign or delete those first, then try again. ')
+      + (detail ? '[' + detail + ']' : '');
   }
   return 'Change could not be saved: ' + (msg || 'unknown error') + '. Nothing was changed.';
 }
