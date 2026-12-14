@@ -144,7 +144,7 @@ Rules:
 3. Never use a faculty at a cell listed for them in busyF, never a room at a cell listed in busyR, never a faculty on a day in their "off" list.
 4. A faculty can be used at most "left" times in total.
 5. Subjects with t="L" (lab) need 2 (or 3) CONSECUTIVE periods on the same day, in a room with t="lab" if any. Theory subjects use t="room" rooms. If no room fits, use null.
-6. Spread each subject over different days. Leaving cells empty is fine. Never invent ids.
+6. Spread each subject over different days: place AT MOST 2 periods of the same theory subject on any one day, and never fill a whole day with one subject. Leaving cells empty is fine. Never invent ids.
 Example item using a real free cell from this request: ["${free[0] || 'DO1:P1'}","<subjectId>","<facultyId>",null]`;
 
   const user = JSON.stringify({
@@ -283,6 +283,14 @@ export async function generateTimetableWithAI({ state, departmentId, classSectio
   });
   const hoursDone = new Map();
   existingEntriesForClass.forEach((e) => hoursDone.set(e.subjectId, (hoursDone.get(e.subjectId) || 0) + 1));
+  // How many periods of each subject are already on each day (same limit the local solver uses),
+  // so the AI can't stack one subject across a whole day.
+  const MAX_THEORY_PER_DAY = 2;
+  const subjDay = new Map();
+  existingEntriesForClass.forEach((e) => {
+    const k = e.subjectId + '|' + e.dayOrderId;
+    subjDay.set(k, (subjDay.get(k) || 0) + 1);
+  });
 
   const seenCells = new Set();
   const skipped = [];
@@ -302,11 +310,10 @@ export async function generateTimetableWithAI({ state, departmentId, classSectio
     if (filledCells.has(cellKey)) reasons.push('cell already filled');
     if (seenCells.has(cellKey)) reasons.push('duplicate cell from AI');
     if (!subject) reasons.push('unknown subject');
-    // Theory + Lab needs its exact 2-period lab block and spread-out theory: the local generator owns it.
-    if (subject && isMixedSubject(subject)) reasons.push('Theory + Lab subjects are scheduled by the local generator only');
     if (!faculty || !subject?.facultyIds.includes(facultyId)) reasons.push('faculty not eligible for subject');
     if (roomId && !roomById.has(roomId)) reasons.push('unknown room');
     if (subject && (hoursDone.get(subjectId) || 0) >= (Number(subject.weeklyHours) || 0)) reasons.push('subject weekly hours exceeded');
+    if (subject && subject.type !== 'Lab' && (subjDay.get(subjectId + '|' + dayOrderId) || 0) >= MAX_THEORY_PER_DAY) reasons.push('too many periods of one subject on the same day');
     if (faculty && day && Array.isArray(faculty.availability) && !faculty.availability.includes(day.actualDay)) reasons.push('faculty unavailable that day');
     if (faculty) {
       const cap = Number(faculty.maxWeeklyHours);
@@ -323,6 +330,7 @@ export async function generateTimetableWithAI({ state, departmentId, classSectio
 
     seenCells.add(cellKey);
     hoursDone.set(subjectId, (hoursDone.get(subjectId) || 0) + 1);
+    subjDay.set(subjectId + '|' + dayOrderId, (subjDay.get(subjectId + '|' + dayOrderId) || 0) + 1);
     if (!facSlots.has(facultyId)) facSlots.set(facultyId, new Set());
     facSlots.get(facultyId).add(cellKey);
     entries.push({
