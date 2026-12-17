@@ -245,6 +245,108 @@ function alternateFacultyOptions(entry, subject, state) {
     .filter((f) => !state.timetableEntries.some((e) => e.id !== entry.id && e.facultyId === f.id && e.dayOrderId === entry.dayOrderId && e.periodId === entry.periodId));
 }
 
+// One-click automatic resolution used by the Conflict Center "Resolve" button.
+// Tries, in order, and only ever accepts a change that REMOVES the clicked conflict without
+// creating any new one (checked with computeConflicts on the resulting timetable):
+//   1. move one of the two bookings to a free cell,
+//   2. give one booking to another eligible, free faculty (faculty conflicts only),
+//   3. swap one booking with another period of the SAME class (works when every grid is full).
+// Lab blocks are never split or moved. Returns { next, text } or null when nothing safe exists.
+function autoResolveConflict(conflict, state) {
+  const pairKey = (c) => [c.entryA.id, c.entryB.id].sort().join('~') + '|' + c.type;
+  const before = computeConflicts(state);
+  const beforeKeys = new Set(before.map(pairKey));
+  const targetKey = pairKey(conflict);
+  const isFixed = (next) => {
+    const after = computeConflicts(next);
+    if (after.length >= before.length) return false;
+    for (const c of after) {
+      const k = pairKey(c);
+      if (k === targetKey || !beforeKeys.has(k)) return false;
+    }
+    return true;
+  };
+  const dayById = new Map(state.dayOrders.map((d) => [d.id, d]));
+  const facultyById = new Map(state.faculty.map((f) => [f.id, f]));
+  const periodSlots = state.periods.filter((p) => p.type === 'period');
+  const facultyWorksOn = (facultyId, dayOrderId) => {
+    const f = facultyById.get(facultyId);
+    const d = dayById.get(dayOrderId);
+    return !(f && d && Array.isArray(f.availability) && !f.availability.includes(d.actualDay));
+  };
+  const latest = (e) => state.timetableEntries.find((x) => x.id === e.id) || e;
+  // B is the "conflicting attempt", so it is moved first; A is the fallback.
+  const targets = [latest(conflict.entryB), latest(conflict.entryA)].filter((e) => e && e.type !== 'lab');
+  // Keeps subjects spread: how many periods of this class+subject already sit on that day.
+  const sameDayLoad = (entries, e, dayOrderId) =>
+    entries.filter((x) => x.id !== e.id && x.classSectionId === e.classSectionId && x.subjectId === e.subjectId && x.dayOrderId === dayOrderId).length;
+  const slotLabel = (dayOrderId, periodId) => {
+    const d = dayById.get(dayOrderId);
+    const p = state.periods.find((x) => x.id === periodId);
+    return (d?.actualDay || 'day') + ', ' + (p?.label || 'period');
+  };
+  const entryName = (e) => classLabel(state, state.classSections.find((c) => c.id === e.classSectionId)) + ' \u00b7 ' + (state.subjects.find((x) => x.id === e.subjectId)?.name || 'subject');
+  const finish = (next, text) => ({ next, text });
+
+  // 1. move to a free cell
+  const moves = [];
+  targets.forEach((e, ti) => {
+    for (const d of state.dayOrders) {
+      for (const p of periodSlots) {
+        if (d.id === e.dayOrderId && p.id === e.periodId) continue;
+        if (e.facultyId && !facultyWorksOn(e.facultyId, d.id)) continue;
+        if (state.timetableEntries.some((x) => x.classSectionId === e.classSectionId && x.dayOrderId === d.id && x.periodId === p.id)) continue;
+        moves.push({ e, d, p, rank: (sameDayLoad(state.timetableEntries, e, d.id) >= 2 ? 100 : 0) + ti });
+      }
+    }
+  });
+  moves.sort((a, b) => a.rank - b.rank);
+  for (const m of moves) {
+    const next = { ...state, timetableEntries: state.timetableEntries.map((x) => (x.id === m.e.id ? { ...x, dayOrderId: m.d.id, periodId: m.p.id } : x)) };
+    if (isFixed(next)) return finish(next, 'Moved ' + entryName(m.e) + ' to ' + slotLabel(m.d.id, m.p.id));
+  }
+
+  // 2. another eligible faculty who is free at this exact slot
+  if (conflict.type === 'faculty') {
+    for (const e of targets) {
+      const subject = state.subjects.find((x) => x.id === e.subjectId);
+      for (const f of alternateFacultyOptions(e, subject, state)) {
+        const next = { ...state, timetableEntries: state.timetableEntries.map((x) => (x.id === e.id ? { ...x, facultyId: f.id } : x)) };
+        if (isFixed(next)) return finish(next, 'Gave ' + entryName(e) + ' to ' + f.name);
+      }
+    }
+  }
+
+  // 3. swap with another (non-lab) period of the same class
+  let bestSwap = null;
+  targets.forEach((e, ti) => {
+    for (const x of state.timetableEntries) {
+      if (x.id === e.id || x.classSectionId !== e.classSectionId || x.type === 'lab') continue;
+      if (x.dayOrderId === e.dayOrderId && x.periodId === e.periodId) continue;
+      if (e.facultyId && !facultyWorksOn(e.facultyId, x.dayOrderId)) continue;
+      if (x.facultyId && !facultyWorksOn(x.facultyId, e.dayOrderId)) continue;
+      const next = {
+        ...state,
+        timetableEntries: state.timetableEntries.map((y) => {
+          if (y.id === e.id) return { ...y, dayOrderId: x.dayOrderId, periodId: x.periodId };
+          if (y.id === x.id) return { ...y, dayOrderId: e.dayOrderId, periodId: e.periodId };
+          return y;
+        }),
+      };
+      if (!isFixed(next)) continue;
+      const moved = next.timetableEntries;
+      const rank = (sameDayLoad(moved, moved.find((y) => y.id === e.id), x.dayOrderId) >= 2 ? 100 : 0)
+        + (sameDayLoad(moved, moved.find((y) => y.id === x.id), e.dayOrderId) >= 2 ? 100 : 0) + ti;
+      if (!bestSwap || rank < bestSwap.rank) bestSwap = { next, rank, e, x };
+    }
+  });
+  if (bestSwap) {
+    const { e, x } = bestSwap;
+    return finish(bestSwap.next, 'Swapped ' + entryName(e) + ' (' + slotLabel(e.dayOrderId, e.periodId) + ') with ' + (state.subjects.find((s) => s.id === x.subjectId)?.name || 'another period') + ' (' + slotLabel(x.dayOrderId, x.periodId) + ')');
+  }
+  return null;
+}
+
 function timeAgo(ts) {
   const diff = Math.max(0, Date.now() - ts);
   const min = Math.floor(diff / 60000);
@@ -3440,7 +3542,7 @@ function ExportToolbar({ state, classSection, entries, departmentId, year, secti
   );
 }
 
-function ConflictCard({ c, state, onView, highlightId }) {
+function ConflictCard({ c, state, onView, onResolve, highlightId }) {
   const [flashing, ref] = useFlashHighlight(highlightId, c.id);
   return (
     <Card ref={ref} className="p-4" style={{ borderColor: T.critical, boxShadow: flashing ? `0 0 0 2px ${T.critical}` : 'none' }}>
@@ -3455,7 +3557,7 @@ function ConflictCard({ c, state, onView, highlightId }) {
       <p className="mt-1 text-xs" style={{ color: T.muted }}>{c.dayOrder?.actualDay} {'\u00b7'} {c.period?.label}</p>
       <div className="mt-3 flex gap-2">
         <GhostButton onClick={() => onView(c)}>View</GhostButton>
-        <PrimaryButton onClick={() => onView(c)}>Resolve</PrimaryButton>
+        <PrimaryButton onClick={() => (onResolve || onView)(c)}>Resolve</PrimaryButton>
       </div>
     </Card>
   );
@@ -3466,6 +3568,19 @@ function ConflictCenter({ state, actions, conflicts, highlightId = null }) {
   const [resolveTarget, setResolveTarget] = useState(null);
   const types = ['All', 'faculty', 'classroom', 'class'];
   const filtered = filter === 'All' ? conflicts : conflicts.filter((c) => c.type === filter);
+
+  // "Resolve" fixes the conflict automatically; if no safe automatic fix exists, fall back to the
+  // manual drawer (same as "View") so nothing is ever changed blindly.
+  function autoResolve(c) {
+    const result = autoResolveConflict(c, state);
+    if (!result) {
+      actions.toast('No safe automatic fix found \u2014 choose an option manually.');
+      setResolveTarget(c);
+      return;
+    }
+    actions.persist(actions.logActivity(result.next, 'Conflict resolved \u2014 ' + result.text, { entityType: 'timetable', entityId: c.classA?.departmentId || c.classB?.departmentId || null }));
+    actions.toast('Conflict resolved: ' + result.text + '.');
+  }
 
   return (
     <div>
@@ -3483,7 +3598,7 @@ function ConflictCenter({ state, actions, conflicts, highlightId = null }) {
       ) : (
         <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
           {filtered.map((c) => (
-            <ConflictCard key={c.id} c={c} state={state} onView={setResolveTarget} highlightId={highlightId} />
+            <ConflictCard key={c.id} c={c} state={state} onView={setResolveTarget} onResolve={autoResolve} highlightId={highlightId} />
           ))}
         </div>
       )}
